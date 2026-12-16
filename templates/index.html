@@ -1,0 +1,225 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Context Chat</title>
+<style>
+  :root { --bg:#0f172a; --panel:#111c33; --line:#22314f; --text:#e5e9f2; --muted:#8a97b1; --accent:#4f8cff; }
+  * { box-sizing: border-box; }
+  body { margin:0; height:100vh; display:flex; font-family:Segoe UI, Roboto, Arial, sans-serif; background:var(--bg); color:var(--text); }
+  aside { width:300px; background:var(--panel); border-right:1px solid var(--line); padding:20px; display:flex; flex-direction:column; gap:14px; overflow-y:auto; }
+  h1 { font-size:20px; margin:0; }
+  .badge { font-size:12px; color:var(--muted); }
+  .dot { display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:6px; background:{{ '#22c55e' if live else '#f59e0b' }}; }
+  button, label.btn { background:var(--accent); color:#fff; border:0; border-radius:8px; padding:9px 12px; cursor:pointer; font-size:14px; text-align:center; }
+  button.ghost { background:transparent; border:1px solid var(--line); color:var(--text); }
+  input[type=file] { display:none; }
+  .doc { display:flex; justify-content:space-between; align-items:center; gap:8px; padding:8px 10px; border:1px solid var(--line); border-radius:8px; font-size:13px; }
+  .doc span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .doc button { padding:2px 8px; background:transparent; color:#f87171; border:1px solid var(--line); }
+  .ctrl { font-size:13px; color:var(--muted); display:flex; justify-content:space-between; align-items:center; }
+  .ctrl input, .ctrl select { background:var(--bg); color:var(--text); border:1px solid var(--line); border-radius:6px; padding:4px; }
+  .ctrl input { width:60px; }
+  .hint { font-size:11.5px; color:var(--muted); line-height:1.4; margin-top:-6px; }
+  main { flex:1; display:flex; flex-direction:column; min-width:0; }
+  #log { flex:1; overflow-y:auto; padding:24px; display:flex; flex-direction:column; gap:16px; }
+  .msg { max-width:780px; padding:12px 16px; border-radius:12px; line-height:1.55; white-space:pre-wrap; word-wrap:break-word; }
+  .user { align-self:flex-end; background:var(--accent); }
+  .bot { align-self:flex-start; background:var(--panel); border:1px solid var(--line); }
+  .tag { display:inline-block; font-size:11px; padding:1px 8px; border-radius:999px; margin-bottom:8px; border:1px solid var(--line); color:var(--muted); }
+  .tag.docs { color:#4ade80; } .tag.web { color:#60a5fa; } .tag.image { color:#f472b6; }
+  code { background:var(--bg); padding:1px 5px; border-radius:4px; font-size:13px; }
+  details { margin-top:10px; font-size:12.5px; color:var(--muted); white-space:normal; }
+  details p { margin:6px 0; padding:8px; background:var(--bg); border-radius:6px; }
+  details a { color:var(--accent); text-decoration:none; }
+  details a:hover { text-decoration:underline; }
+  .gallery { display:grid; grid-template-columns:repeat(auto-fill, minmax(170px, 1fr)); gap:10px; margin-top:12px; width:min(720px, 100%); }
+  .gallery a { display:block; border-radius:10px; overflow:hidden; border:1px solid var(--line); background:var(--bg); aspect-ratio:1/1; }
+  .gallery img { width:100%; height:100%; object-fit:cover; display:block; transition:transform .2s; }
+  .gallery a:hover img { transform:scale(1.05); }
+  form { display:flex; gap:10px; padding:16px 24px; border-top:1px solid var(--line); }
+  form input { flex:1; padding:12px 14px; border-radius:10px; border:1px solid var(--line); background:var(--panel); color:var(--text); font-size:15px; }
+  .empty { margin:auto; color:var(--muted); text-align:center; line-height:1.8; }
+</style>
+</head>
+<body>
+<aside>
+  <div>
+    <h1>Context Chat</h1>
+    <div class="badge"><span class="dot"></span>{{ model }} {{ '(live)' if live else '(offline demo)' }}</div>
+  </div>
+  <label class="btn" for="files">Upload documents</label>
+  <input id="files" type="file" multiple accept=".txt,.md,.pdf">
+  <div id="docs"></div>
+  <div class="ctrl">Answer source
+    <select id="mode">
+      <option value="auto">Auto (docs + web)</option>
+      <option value="docs">Documents only</option>
+      <option value="web">Web only</option>
+    </select>
+  </div>
+  <div class="hint">Auto: documents first, web search when the documents do not have the answer. Image requests always show real images.</div>
+  <div class="ctrl">Top-K passages <input id="topk" type="number" min="1" max="8" value="4"></div>
+  <div class="ctrl">Memory window <input id="window" type="number" min="0" max="20" value="6"></div>
+  <button class="ghost" id="export">Export chat</button>
+  <button class="ghost" id="clear">Clear chat</button>
+</aside>
+
+<main>
+  <div id="log"></div>
+  <form id="form">
+    <input id="q" placeholder="Ask about your documents, the web, or say 'rose image'..." autocomplete="off">
+    <button type="submit">Send</button>
+  </form>
+</main>
+
+<script>
+const $ = (s) => document.querySelector(s);
+const sid = localStorage.getItem("sid") || ("S" + Math.random().toString(36).slice(2, 10));
+localStorage.setItem("sid", sid);
+$("#mode").value = localStorage.getItem("mode") || "auto";
+$("#mode").onchange = () => localStorage.setItem("mode", $("#mode").value);
+
+const TAGS = { docs: "From your documents", web: "From the web", image: "Images" };
+
+function esc(t) {
+  const map = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" };
+  return String(t).replace(/[&<>"]/g, (c) => map[c]);
+}
+// Minimal, safe formatting: escape first, then allow **bold** and `code`.
+function fmt(t) {
+  return esc(t)
+    .replace(/\*\*(.+?)\*\*/g, "<b>$1</b>")
+    .replace(/`([^`\n]+)`/g, "<code>$1</code>");
+}
+const isHttp = (u) => /^https?:\/\//i.test(u || "");
+
+function buildGallery(images) {
+  const g = document.createElement("div");
+  g.className = "gallery";
+  images.forEach((im) => {
+    const a = document.createElement("a");
+    a.href = isHttp(im.image) ? im.image : "#";
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    a.title = im.title || "";
+    const img = document.createElement("img");
+    img.loading = "lazy";
+    img.alt = im.title || "image";
+    img.referrerPolicy = "no-referrer";
+    const first = isHttp(im.thumb) ? im.thumb : im.image;
+    const fallback = im.image;
+    img.src = first;
+    img.onerror = () => {               // thumbnail failed -> try full image -> else hide tile
+      if (img.src !== fallback && isHttp(fallback)) img.src = fallback;
+      else a.remove();
+    };
+    a.appendChild(img);
+    g.appendChild(a);
+  });
+  return g;
+}
+
+function buildSources(sources) {
+  const d = document.createElement("details");
+  d.innerHTML = "<summary>" + sources.length + " source(s)</summary>" +
+    sources.map((s) => {
+      const title = isHttp(s.url)
+        ? '<a href="' + esc(s.url) + '" target="_blank" rel="noopener noreferrer">' + esc(s.title) + "</a>"
+        : esc(s.title);
+      const score = s.score != null ? " (score " + s.score + ")" : "";
+      return "<p><b>[" + s.n + "]</b> " + title + score + "<br>" + esc(s.text) + "...</p>";
+    }).join("");
+  return d;
+}
+
+function addMsg(role, text, sources, images, mode) {
+  const log = $("#log");
+  const empty = log.querySelector(".empty");
+  if (empty) empty.remove();
+  const div = document.createElement("div");
+  div.className = "msg " + (role === "user" ? "user" : "bot");
+  let html = "";
+  if (role !== "user" && TAGS[mode]) html += '<div class="tag ' + mode + '">' + TAGS[mode] + "</div><br>";
+  div.innerHTML = html + fmt(text);
+  if (images && images.length) div.appendChild(buildGallery(images));
+  if (sources && sources.length) div.appendChild(buildSources(sources));
+  log.appendChild(div);
+  log.scrollTop = log.scrollHeight;
+  return div;
+}
+
+function showEmpty() {
+  $("#log").innerHTML = '<div class="empty">Upload a document, or just ask anything.<br>' +
+    'Try: "latest AI news" &bull; "rose image" &bull; a question about your PDF</div>';
+}
+
+async function loadDocs() {
+  const docs = await (await fetch("/api/documents")).json();
+  $("#docs").innerHTML = docs.map((d) =>
+    '<div class="doc"><span title="' + esc(d.name) + '">' + esc(d.name) + " (" + d.chunk_count + ')</span>' +
+    '<button data-id="' + d.id + '">x</button></div>').join("") || '<div class="badge">No documents yet.</div>';
+  document.querySelectorAll(".doc button").forEach((b) => {
+    b.onclick = async () => {
+      await fetch("/api/documents/" + b.dataset.id, { method: "DELETE" });
+      loadDocs();
+    };
+  });
+}
+
+async function loadHistory() {
+  const rows = await (await fetch("/api/history/" + sid)).json();
+  if (!rows.length) return showEmpty();
+  rows.forEach((r) => addMsg(r.role, r.content, r.sources, r.images, r.mode));
+}
+
+$("#files").onchange = async (e) => {
+  const fd = new FormData();
+  for (const f of e.target.files) fd.append("files", f);
+  const res = await (await fetch("/api/upload", { method: "POST", body: fd })).json();
+  if (res.errors && res.errors.length) alert(res.errors.join("\n"));
+  e.target.value = "";
+  loadDocs();
+};
+
+$("#form").onsubmit = async (e) => {
+  e.preventDefault();
+  const message = $("#q").value.trim();
+  if (!message) return;
+  $("#q").value = "";
+  addMsg("user", message);
+  const pending = addMsg("bot", "Thinking...");
+  try {
+    const res = await fetch("/api/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        message: message,
+        session_id: sid,
+        mode: $("#mode").value,
+        top_k: Number($("#topk").value),
+        window: Number($("#window").value),
+      }),
+    });
+    const data = await res.json();
+    pending.remove();
+    if (res.ok) addMsg("bot", data.answer || "No response.", data.sources, data.images, data.mode);
+    else addMsg("bot", data.error || "The request failed.");
+  } catch (err) {
+    pending.remove();
+    addMsg("bot", "Network error: " + err.message);
+  }
+};
+
+$("#clear").onclick = async () => {
+  await fetch("/api/history/" + sid, { method: "DELETE" });
+  showEmpty();
+};
+$("#export").onclick = () => { window.location = "/api/export/" + sid; };
+
+loadDocs();
+loadHistory();
+</script>
+</body>
+</html>
